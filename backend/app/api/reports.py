@@ -220,7 +220,7 @@ async def get_agent_history(
                 dt_end = end_date
             query = query.where(AgentReportEntity.Timestamp <= dt_end)
             
-    query = query.order_by(AgentReportEntity.Timestamp.desc())
+    query = query.order_by(AgentReportEntity.Timestamp.desc().nulls_last(), AgentReportEntity.Id.desc())
     query = query.limit(limit).offset(offset)
     
     result = await db.execute(query)

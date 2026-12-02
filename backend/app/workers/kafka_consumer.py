@@ -128,6 +128,37 @@ class KafkaConsumerWorker:
 
                 await detection_engine.process_telemetry_event(db, event, agent_id)
 
+                # 2b. Predictive Crash Shield & Disk Pressure Alert Escalation
+                ev_type = event.get("EventType")
+                if ev_type == "DeterministicSystemHealthReport":
+                    try:
+                        from app.services.predictive_alert_handler import handle_deterministic_health_report
+                        raw_tid = event.get("TenantId")
+                        tid_val = int(raw_tid) if raw_tid is not None and str(raw_tid).isdigit() else None
+                        health_payload = event.get("Payload") if isinstance(event.get("Payload"), dict) else event
+                        await handle_deterministic_health_report(db, agent_id, tid_val, health_payload)
+                    except Exception as ph_err:
+                        print(f"[PredictiveHealth] Kafka evaluation error: {ph_err}", flush=True)
+                elif ev_type == "SelfResolveAction":
+                    try:
+                        from app.db.models import EventLog
+                        raw_tid = event.get("TenantId")
+                        tid_val = int(raw_tid) if raw_tid is not None and str(raw_tid).isdigit() else None
+                        payload_obj = event.get("Payload") if isinstance(event.get("Payload"), dict) else event
+                        details_msg = payload_obj.get("Details") or json.dumps(payload_obj)
+                        db.add(EventLog(
+                            AgentId=agent_id,
+                            TenantId=tid_val,
+                            Type="SelfResolveAction",
+                            Details=str(details_msg),
+                            Severity=payload_obj.get("Severity", "Info"),
+                            IsAlert=False,
+                            Timestamp=datetime.utcnow()
+                        ))
+                        await db.commit()
+                    except Exception as sr_err:
+                        print(f"[SelfResolve] Error logging self-resolve event: {sr_err}", flush=True)
+
                 # 3. Real-Time Threat Intelligence (IOC) Matching
                 indicators = []
                 if event.get("RemoteIp"): indicators.append(("IPv4", event.get("RemoteIp")))

@@ -94,6 +94,58 @@ async def get_saml_metadata(tenant_id: int, db: AsyncSession = Depends(get_db)):
 
 
 # ---------------------------------------------------------------------------
+# POST /api/sso/lookup
+# Resolves corporate organization / domain to tenant SSO configuration
+# ---------------------------------------------------------------------------
+
+class SsoLookupRequest(BaseModel):
+    org: str
+
+@router.post("/lookup")
+async def sso_lookup(req: SsoLookupRequest, db: AsyncSession = Depends(get_db)):
+    """Resolves organization domain or identifier to initiate SAML / SSO login."""
+    org_str = req.org.strip().lower()
+    if not org_str:
+        raise HTTPException(status_code=400, detail="Organization domain is required")
+
+    from sqlalchemy import or_, func
+    res = await db.execute(
+        select(Tenant).where(
+            or_(
+                func.lower(Tenant.Name) == org_str,
+                func.lower(Tenant.Name).contains(org_str),
+                func.lower(Tenant.AdminEmail).contains(org_str)
+            )
+        )
+    )
+    tenant = res.scalars().first()
+    if not tenant:
+        # Fallback to default tenant if single tenant deployment
+        res_first = await db.execute(select(Tenant).order_by(Tenant.Id))
+        tenant = res_first.scalars().first()
+
+    if not tenant:
+        raise HTTPException(status_code=404, detail="Organization not registered for Enterprise SSO")
+
+    sso_cfg = {}
+    if hasattr(tenant, "SsoConfigJson") and tenant.SsoConfigJson:
+        try:
+            sso_cfg = tenant.SsoConfigJson if isinstance(tenant.SsoConfigJson, dict) else json.loads(tenant.SsoConfigJson)
+        except Exception:
+            sso_cfg = {}
+
+    idp_url = sso_cfg.get("idp_url") or f"/api/sso/metadata/{tenant.Id}"
+    return {
+        "status": "success",
+        "tenant_id": tenant.Id,
+        "tenant_name": tenant.Name,
+        "sso_enabled": sso_cfg.get("enabled", True),
+        "idp_url": idp_url,
+        "acs_url": f"/api/sso/acs/{tenant.Id}"
+    }
+
+
+# ---------------------------------------------------------------------------
 # POST /api/sso/acs/{tenant_id}
 # Assertion Consumer Service — receives SAML Response from the IdP
 # ---------------------------------------------------------------------------

@@ -94,13 +94,19 @@ class EmailService:
             from email.mime.base import MIMEBase # type: ignore
             from email import encoders # type: ignore
             
+            filename = os.path.basename(attachment_path)
+            # Remove any internal temporary prefix so filename is clean: e.g. "RSTs-Mac-mini_alert_details.txt"
+            clean_filename = filename
+            if "_" in filename and filename.startswith("tmp"):
+                clean_filename = filename.split("_", 1)[1]
+
             with open(attachment_path, "rb") as f:
-                part = MIMEBase("application", "octet-stream")
+                part = MIMEBase("text", "plain")
                 part.set_payload(f.read())
                 encoders.encode_base64(part)
                 part.add_header(
                     "Content-Disposition",
-                    f"attachment; filename={os.path.basename(attachment_path)}",
+                    f'attachment; filename="{clean_filename}"'
                 )
                 message.attach(part)
 

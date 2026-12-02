@@ -68,7 +68,41 @@ async def get_audit_logs(
 
         query = query.order_by(desc(AuditLog.Timestamp)).limit(limit)
         result = await db.execute(query)
-        return result.scalars().all()
+        audit_records = result.scalars().all()
+
+        from ..db.models import RefreshToken # type: ignore
+        from datetime import timedelta
+        import re
+
+        out = []
+        for r in audit_records:
+            d = {
+                "Id": r.Id,
+                "TenantId": r.TenantId,
+                "Actor": r.Actor,
+                "Action": r.Action,
+                "Target": r.Target,
+                "Details": r.Details,
+                "Timestamp": r.Timestamp,
+                "IpAddress": "-"
+            }
+            ip_match = re.search(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", r.Details or "")
+            if ip_match:
+                d["IpAddress"] = ip_match.group(0)
+            elif r.Action == "User Login" and r.Actor:
+                try:
+                    rt_query = select(RefreshToken.IpAddress).join(User, RefreshToken.UserId == User.Id).where(
+                        User.Username == r.Actor,
+                        RefreshToken.CreatedAt >= r.Timestamp - timedelta(seconds=10),
+                        RefreshToken.CreatedAt <= r.Timestamp + timedelta(seconds=10)
+                    ).limit(1)
+                    rt_res = await db.execute(rt_query)
+                    rt_ip = rt_res.scalars().first()
+                    if rt_ip:
+                        d["IpAddress"] = rt_ip
+                except: pass
+            out.append(d)
+        return out
     else:
         # UNIFIED VIEW (AuditLog + EventLog)
         # Note: EventLog doesn't have TenantId, we must join with Agents
@@ -112,3 +146,43 @@ async def get_audit_logs(
         result = await db.execute(combined_query)
         # Return as list of dicts for union
         return [dict(row._mapping) for row in result.all()]
+
+
+@router.get("/logins")
+async def get_portal_login_history(
+    limit: int = 50,
+    current_user: User = Depends(get_current_user), 
+    db: AsyncSession = Depends(get_db)
+):
+    """Returns recent portal login sessions with IP, UserAgent, and timestamp."""
+    from ..db.models import RefreshToken  # type: ignore
+    
+    query = (
+        select(
+            RefreshToken.Id,
+            User.Username,
+            RefreshToken.IpAddress,
+            RefreshToken.UserAgent,
+            RefreshToken.CreatedAt,
+            RefreshToken.RevokedAt
+        )
+        .join(User, RefreshToken.UserId == User.Id)
+    )
+    if current_user.Role != "SuperAdmin":
+        query = query.where(User.TenantId == current_user.TenantId)
+        
+    query = query.order_by(desc(RefreshToken.Id)).limit(limit)
+    result = await db.execute(query)
+    
+    return [
+        {
+            "id": row.Id,
+            "username": row.Username,
+            "ip_address": row.IpAddress or "Unknown",
+            "user_agent": row.UserAgent or "Unknown Browser",
+            "timestamp": row.CreatedAt.isoformat() if row.CreatedAt else None,
+            "is_active": row.RevokedAt is None
+        }
+        for row in result.all()
+    ]
+

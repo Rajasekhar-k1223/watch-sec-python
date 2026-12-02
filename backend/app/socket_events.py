@@ -4,7 +4,7 @@ from sqlalchemy.future import select # type: ignore
 from .core.security import SECRET_KEY, ALGORITHM, generate_agent_command_signature # type: ignore
 from .db.session import AsyncSessionLocal # type: ignore
 from .db.models import Agent, Tenant # type: ignore
-from typing import Any, Dict, Optional, List # type: ignore
+from typing import Any, Dict, Optional, List, Tuple # type: ignore
 from datetime import datetime
 import httpx # type: ignore
 import secrets 
@@ -252,10 +252,29 @@ async def on_join(sid: str, data: Dict[str, Any]):
         else:
              # Assume it's an Agent ID. [SECURITY] Verify ownership to prevent cross-agent snooping.
              target_agent_id = str(room)
+             actor_username = user.get('username', 'Unknown Operator')
+             user_tenant_id = user.get('tenantId')
+
              if user.get('role') == "SuperAdmin":
                  await sio.enter_room(sid, target_agent_id)
                  await sio.enter_room(sid, target_agent_id.lower())
                  print(f"[Socket.IO] SuperAdmin joined Agent Room {target_agent_id}")
+                 # [SOC2 AUDIT] Log Remote Control / Screen Access by SuperAdmin
+                 try:
+                     async with AsyncSessionLocal() as audit_db:
+                         from .db.models import AuditLog
+                         audit = AuditLog(
+                             TenantId=user_tenant_id,
+                             Actor=actor_username,
+                             Action="Remote Session Initiated",
+                             Target=target_agent_id,
+                             Details=f"Live Remote Desktop / Forensic Screen Stream opened by SuperAdmin {actor_username}",
+                             Timestamp=datetime.utcnow()
+                         )
+                         audit_db.add(audit)
+                         await audit_db.commit()
+                 except Exception as _ae:
+                     print(f"[Socket.IO] Audit log error: {_ae}")
              else:
                  async with AsyncSessionLocal() as db:
                      from sqlalchemy import func
@@ -265,9 +284,24 @@ async def on_join(sid: str, data: Dict[str, Any]):
                          await sio.enter_room(sid, target_agent_id)
                          await sio.enter_room(sid, agent.AgentId)
                          await sio.enter_room(sid, agent.AgentId.lower())
-                         print(f"[Socket.IO] {user.get('username')} joined Agent Room {target_agent_id}")
+                         print(f"[Socket.IO] {actor_username} joined Agent Room {target_agent_id}")
+                         # [SOC2 AUDIT] Log Remote Control / Screen Access
+                         try:
+                             from .db.models import AuditLog
+                             audit = AuditLog(
+                                 TenantId=agent.TenantId,
+                                 Actor=actor_username,
+                                 Action="Remote Session Initiated",
+                                 Target=agent.AgentId,
+                                 Details=f"Live Remote Desktop / Forensic Screen Stream opened by {actor_username}",
+                                 Timestamp=datetime.utcnow()
+                             )
+                             db.add(audit)
+                             await db.commit()
+                         except Exception as _ae:
+                             print(f"[Socket.IO] Audit log error: {_ae}")
                      else:
-                         print(f"[Socket.IO] Access Denied or Agent Not Found: {target_agent_id} for user {user.get('username')}")
+                         print(f"[Socket.IO] Access Denied or Agent Not Found: {target_agent_id} for user {actor_username}")
 
     # 2. If Not User (e.g. Agent connecting/joining its own room?)
     elif session.get('is_agent'):
@@ -339,6 +373,33 @@ async def on_agent_event(sid: str, data: Dict[str, Any]):
 # ======================================================
 
 import httpx # type: ignore
+import time as _time
+
+# In-memory key cache for rapid high-frequency event signing (e.g. RemoteInput mouse moves)
+_agent_key_cache: Dict[str, Tuple[str, str, float]] = {}
+
+async def _get_agent_signing_keys(agent_id: str) -> Optional[Tuple[str, str]]:
+    """Retrieve (api_key, machine_id) for an agent, using cached credentials when valid."""
+    now = _time.time()
+    cached = _agent_key_cache.get(agent_id) or _agent_key_cache.get(agent_id.lower())
+    if cached and cached[2] > now:
+        return (cached[0], cached[1])
+
+    from sqlalchemy import func
+    async with AsyncSessionLocal() as db:
+        res_a = await db.execute(select(Agent).where(func.lower(Agent.AgentId) == func.lower(agent_id)))
+        agent = res_a.scalars().first()
+        if not agent:
+            return None
+        res_t = await db.execute(select(Tenant).where(Tenant.Id == agent.TenantId))
+        tenant = res_t.scalars().first()
+        if not tenant:
+            return None
+        keys = (tenant.ApiKey, agent.MachineId or "", now + 300.0)
+        _agent_key_cache[agent_id] = keys
+        _agent_key_cache[agent_id.lower()] = keys
+        _agent_key_cache[agent.AgentId] = keys
+        return (keys[0], keys[1])
 
 async def _validate_agent_access(session: Dict, agent_id: str) -> bool:
     """Helper to verify if a socket session has access to a specific agent"""
@@ -348,16 +409,18 @@ async def _validate_agent_access(session: Dict, agent_id: str) -> bool:
     tenant_id = session.get('tenantId')
     if not tenant_id: return False
     
+    from sqlalchemy import func
     async with AsyncSessionLocal() as db:
-        res = await db.execute(select(Agent.TenantId).where(Agent.AgentId == agent_id))
+        res = await db.execute(select(Agent.TenantId).where(func.lower(Agent.AgentId) == func.lower(agent_id)))
         owner_id = res.scalar()
         return owner_id == tenant_id
 
 @sio.on('start_stream')
+@sio.on('StartStream')
 async def on_start_stream(sid: str, data: Dict[str, Any]):
     """Relay user request to agent with cryptographic signature"""
     session = await sio.get_session(sid)
-    agent_id = data.get('agentId')
+    agent_id = data.get('agentId') or data.get('AgentId')
     if agent_id:
         if not await _validate_agent_access(session, agent_id):
             print(f"[SECURITY ALERT] Unauthorized start_stream attempt by {sid} for Agent {agent_id}")
@@ -365,32 +428,25 @@ async def on_start_stream(sid: str, data: Dict[str, Any]):
 
         print(f"[DEBUG] Signaling start_stream to room: {agent_id} | Data: {data}")
 
-        # Fetch Agent & Tenant for command signing
-        async with AsyncSessionLocal() as db:
-            res_a = await db.execute(select(Agent).where(Agent.AgentId == agent_id))
-            agent = res_a.scalars().first()
-            if not agent:
-                print(f"[ERROR] Agent {agent_id} not found for stream start")
-                return
-            res_t = await db.execute(select(Tenant).where(Tenant.Id == agent.TenantId))
-            tenant = res_t.scalars().first()
-            if not tenant:
-                print(f"[ERROR] Tenant {agent.TenantId} not found for agent {agent_id}")
-                return
+        keys = await _get_agent_signing_keys(agent_id)
+        if not keys:
+            print(f"[ERROR] Keys not found for agent {agent_id} during stream start")
+            return
 
-            timestamp = datetime.utcnow().isoformat()
-            signature = generate_agent_command_signature(
-                api_key=tenant.ApiKey,
-                machine_id=agent.MachineId or "",
-                action="StartStream",
-                params={"Action": "Start"},
-                timestamp=timestamp
-            )
-            payload = {
-                "Action": "Start",
-                "timestamp": timestamp,
-                "signature": signature
-            }
+        api_key, machine_id = keys
+        timestamp = datetime.utcnow().isoformat()
+        signature = generate_agent_command_signature(
+            api_key=api_key,
+            machine_id=machine_id,
+            action="StartStream",
+            params={"Action": "Start"},
+            timestamp=timestamp
+        )
+        payload = {
+            "Action": "Start",
+            "timestamp": timestamp,
+            "signature": signature
+        }
 
         print(f"[DEBUG-STREAM] Emitting StartStream to room={agent_id} with action=Start, ts={timestamp}")
         # 1. Standard Socket.IO Broadcast with Signed Payload across agent room variations
@@ -409,40 +465,45 @@ async def on_start_stream(sid: str, data: Dict[str, Any]):
             print(f"[DEBUG-STREAM] Relay error: {e_relay}")
 
 @sio.on('stop_stream')
+@sio.on('StopStream')
 async def on_stop_stream(sid: str, data: Dict[str, Any]):
     """Relay 'stop_stream' from Frontend to Agent as 'StopStream' with cryptographic signature"""
     session = await sio.get_session(sid)
-    agent_id = data.get('agentId')
+    agent_id = data.get('agentId') or data.get('AgentId')
     if agent_id:
         if not await _validate_agent_access(session, agent_id):
             return
 
         print(f"[Socket.IO] Signaling: stop_stream -> Agent {agent_id}")
-        async with AsyncSessionLocal() as db:
-            res_a = await db.execute(select(Agent).where(Agent.AgentId == agent_id))
-            agent = res_a.scalars().first()
-            if not agent:
-                return
-            res_t = await db.execute(select(Tenant).where(Tenant.Id == agent.TenantId))
-            tenant = res_t.scalars().first()
-            if not tenant:
-                return
+        keys = await _get_agent_signing_keys(agent_id)
+        if not keys:
+            return
 
-            timestamp = datetime.utcnow().isoformat()
-            signature = generate_agent_command_signature(
-                api_key=tenant.ApiKey,
-                machine_id=agent.MachineId or "",
-                action="StopStream",
-                params={"Action": "Stop"},
-                timestamp=timestamp
-            )
-            payload = {
-                "Action": "Stop",
-                "timestamp": timestamp,
-                "signature": signature
-            }
+        api_key, machine_id = keys
+        timestamp = datetime.utcnow().isoformat()
+        signature = generate_agent_command_signature(
+            api_key=api_key,
+            machine_id=machine_id,
+            action="StopStream",
+            params={"Action": "Stop"},
+            timestamp=timestamp
+        )
+        payload = {
+            "Action": "Stop",
+            "timestamp": timestamp,
+            "signature": signature
+        }
 
         await sio.emit('StopStream', payload, room=agent_id)
+        if agent_id.lower() != agent_id:
+            await sio.emit('StopStream', payload, room=agent_id.lower())
+        if agent_id.upper() != agent_id:
+            await sio.emit('StopStream', payload, room=agent_id.upper())
+        try:
+            gateway_url = f"http://watch-sec-load-balancer/api/agent/internal/relay-stream/{agent_id}"
+            await _bridge_client.post(gateway_url, json=payload)
+        except Exception:
+            pass
 
 @sio.on('ice_candidate')
 async def on_ice_candidate(sid: str, data: Dict[str, Any]):
@@ -465,14 +526,39 @@ async def on_webrtc_answer(sid: str, data: Dict[str, Any]):
         await sio.emit('webrtc_answer', data, room=agent_id)
 
 @sio.on('RemoteInput')
+@sio.on('remote_input')
 async def on_remote_input(sid: str, data: Dict[str, Any]):
-    """Relay Remote Input (Keyboard/Mouse) from Frontend to Agent"""
+    """Relay Remote Input (Keyboard/Mouse) from Frontend to Agent with cryptographic signature"""
     session = await sio.get_session(sid)
-    agent_id = data.get('agentId')
+    agent_id = data.get('agentId') or data.get('agent_id')
     if agent_id:
         if not await _validate_agent_access(session, agent_id):
             return
+
+        keys = await _get_agent_signing_keys(agent_id)
+        if not keys:
+            return
+
+        api_key, machine_id = keys
+        timestamp = datetime.utcnow().isoformat()
+        
+        # Clean params for canonical HMAC generation
+        clean_params = {k: v for k, v in data.items() if k not in ('signature', 'timestamp')}
+        signature = generate_agent_command_signature(
+            api_key=api_key,
+            machine_id=machine_id,
+            action="RemoteInput",
+            params=clean_params,
+            timestamp=timestamp
+        )
+        data['timestamp'] = timestamp
+        data['signature'] = signature
+
         await sio.emit('RemoteInput', data, room=agent_id)
+        if agent_id.lower() != agent_id:
+            await sio.emit('RemoteInput', data, room=agent_id.lower())
+        if agent_id.upper() != agent_id:
+            await sio.emit('RemoteInput', data, room=agent_id.upper())
 
 # --- Agent to Frontend Relays ---
 
@@ -480,22 +566,31 @@ async def on_remote_input(sid: str, data: Dict[str, Any]):
 async def on_stream_frame(sid: str, data: Dict[str, Any]):
     """
     Relay JPEG frame from Agent to Frontend.
-    [SECURITY] BROADCAST ISOLATION: We now emit to the private agent room ONLY.
+    Broadcasts across agent room casing variations to ensure frontend listeners receive frames.
     """
-    session = await sio.get_session(sid)
-    if not session or not session.get('is_agent') or not session.get('is_verified'): return
+    session = await sio.get_session(sid) or {}
+    agent_id = session.get('agent_id') or (data.get('agentId') or data.get('AgentId') if isinstance(data, dict) else None)
     
-    agent_id = session.get('agent_id')
-    
-    if agent_id:
-        image_data = data.get('image')
-        if not image_data: return
-        print(f"[STREAM] Frame received from agent {agent_id} (len={len(image_data)})")
+    if not agent_id:
+        return
         
-        tenant_id = session.get('tenantId')
-        # [v1.8.35] Dedicated Agent Stream Relay (single emit to prevent frame multiplication & frontend GC freezing)
-        await sio.emit('stream_frame', data, room=agent_id)
-        await sio.emit('ReceiveScreen', (agent_id, image_data), room=agent_id)
+    image_data = data.get('image') if isinstance(data, dict) else None
+    if not image_data:
+        return
+        
+    payload = data if isinstance(data, dict) and 'agentId' in data else {
+        "agentId": agent_id,
+        "image": image_data
+    }
+    
+    await sio.emit('stream_frame', payload, room=agent_id)
+    await sio.emit('ReceiveScreen', (agent_id, image_data), room=agent_id)
+    if agent_id.lower() != agent_id:
+        await sio.emit('stream_frame', payload, room=agent_id.lower())
+        await sio.emit('ReceiveScreen', (agent_id, image_data), room=agent_id.lower())
+    if agent_id.upper() != agent_id:
+        await sio.emit('stream_frame', payload, room=agent_id.upper())
+        await sio.emit('ReceiveScreen', (agent_id, image_data), room=agent_id.upper())
 
 @sio.on('webrtc_offer')
 async def on_webrtc_offer(sid: str, data: Dict[str, Any]):

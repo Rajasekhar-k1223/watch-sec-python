@@ -8,7 +8,7 @@ from typing import List, Optional # type: ignore
 from datetime import datetime, timedelta # type: ignore
 
 from ..db.session import get_db # type: ignore
-from ..db.models import AgentReportEntity, Agent, User, EventLog, ActivityLog as ActivityLogModel # type: ignore
+from ..db.models import AgentReportEntity, Agent, User, EventLog, ActivityLog as ActivityLogModel, AuditLog, DetectionAlert, DetectionRule # type: ignore
 from .deps import get_current_user # type: ignore
 
 router = APIRouter()
@@ -113,7 +113,7 @@ async def get_dashboard_stats(
         tenantId = current_user.TenantId
 
     # [NEW] Fetch Plan for Data Filtering
-    from ..core.constants import FEATURE_TIERS, PLAN_LEVELS # type: ignore
+    from ..core.constants import FEATURE_TIERS, PLAN_LEVELS, LATEST_AGENT_VERSION # type: ignore
     plan_name = "Starter"
     plan_level = 1
     
@@ -332,7 +332,7 @@ async def get_dashboard_stats(
                 "time": label,
                 "cpu": round(float(cpu or 0), 1),
                 "mem": round(float(mem or 0), 1),
-                "net": round(float(net or 0), 1),
+                "net": round(float(net or 0), 3),
                 "full_date": str(bucket)
             })
 
@@ -388,54 +388,98 @@ async def get_dashboard_stats(
         except Exception as e:
             print(f"[Dashboard] Threats Error: {e}")
 
-        # 5. Recent Logs
+        # 5. Recent Logs (Events, Activity, Detection Alerts & Audit Logs)
         recent_logs = []
         try:
-            # Fetch recent EventLog rows within time range
-            q_evts = select(EventLog).where((EventLog.Timestamp >= start_dt) & (EventLog.Timestamp <= end_dt)).order_by(EventLog.Timestamp.desc()).limit(100)
+            q_evts = select(EventLog).where((EventLog.Timestamp >= start_dt) & (EventLog.Timestamp <= end_dt)).order_by(EventLog.Timestamp.desc()).limit(50)
             if tenantId:
                 q_evts = q_evts.where(EventLog.AgentId.in_(tenant_agent_ids))
             res_evts = await db.execute(q_evts)
             evt_docs = res_evts.scalars().all()
-            
-            # Fetch recent ActivityLog rows within time range
+
             q_acts = select(ActivityLogModel).where((ActivityLogModel.Timestamp >= start_dt) & (ActivityLogModel.Timestamp <= end_dt)).order_by(ActivityLogModel.Timestamp.desc()).limit(100)
             if tenantId:
                 q_acts = q_acts.where(ActivityLogModel.TenantId == tenantId)
             res_acts = await db.execute(q_acts)
             act_docs = res_acts.scalars().all()
-            
+
+            alert_ts = func.coalesce(DetectionAlert.LastSeenAt, DetectionAlert.Timestamp)
+            q_alerts = (
+                select(DetectionAlert, DetectionRule.Name, DetectionRule.Severity)
+                .outerjoin(DetectionRule, DetectionAlert.RuleId == DetectionRule.Id)
+                .where((alert_ts >= start_dt) & (alert_ts <= end_dt))
+                .where(DetectionAlert.Status != "False Positive")
+                .order_by(alert_ts.desc())
+                .limit(30)
+            )
+            if tenantId:
+                q_alerts = q_alerts.where(DetectionAlert.TenantId == tenantId)
+            res_alerts = await db.execute(q_alerts)
+            alert_rows = res_alerts.all()
+
+            q_audits = select(AuditLog).where((AuditLog.Timestamp >= start_dt) & (AuditLog.Timestamp <= end_dt)).order_by(AuditLog.Timestamp.desc()).limit(30)
+            if tenantId:
+                q_audits = q_audits.where(AuditLog.TenantId == tenantId)
+            res_audits = await db.execute(q_audits)
+            audit_docs = res_audits.scalars().all()
+
             merged = []
             for doc in evt_docs:
-                if not is_type_allowed(doc.Type): continue
+                if not is_type_allowed(doc.Type):
+                    continue
                 merged.append({
                     "type": doc.Type,
                     "details": doc.Details or "Security Incident",
                     "timestamp": doc.Timestamp,
                     "agentId": doc.AgentId
                 })
-                
+
+            seen_idle_agents = set()
             for doc in act_docs:
-                if not is_type_allowed(doc.ActivityType): continue
+                if not is_type_allowed(doc.ActivityType):
+                    continue
+                # Collapse repeated SystemIdle entries to 1 latest row per agent so real activity stays visible
+                if doc.ActivityType == "SystemIdle":
+                    if doc.AgentId in seen_idle_agents:
+                        continue
+                    seen_idle_agents.add(doc.AgentId)
+                detail_str = f"{doc.ProcessName or ''} {doc.WindowTitle or ''}".strip() or doc.ActivityType
                 merged.append({
                     "type": doc.ActivityType,
-                    "details": f"{doc.ProcessName or ''} {doc.WindowTitle or ''}".strip(),
+                    "details": detail_str,
                     "timestamp": doc.Timestamp,
                     "agentId": doc.AgentId
                 })
-                
-            # Sort by timestamp desc
-            merged.sort(key=lambda x: x["timestamp"], reverse=True)
-            
+
+            for alert_doc, rule_name, severity in alert_rows:
+                merged.append({
+                    "type": f"{severity or 'Security'} Alert",
+                    "details": rule_name or (alert_doc.MatchedContent or "Detection Alert")[:120],
+                    "timestamp": alert_doc.LastSeenAt or alert_doc.Timestamp,
+                    "agentId": alert_doc.AgentId
+                })
+
+            for audit_doc in audit_docs:
+                merged.append({
+                    "type": audit_doc.Action or "Configuration",
+                    "details": audit_doc.Details or audit_doc.Target or audit_doc.Actor or "Audit Event",
+                    "timestamp": audit_doc.Timestamp,
+                    "agentId": audit_doc.Target or audit_doc.Actor
+                })
+
+            merged.sort(key=lambda x: x["timestamp"] or datetime.min, reverse=True)
+
             for item in merged[:100]:
+                if not item["timestamp"]:
+                    continue
                 recent_logs.append({
                     "type": item["type"],
                     "details": item["details"],
                     "timestamp": item["timestamp"].isoformat(),
                     "agentId": item["agentId"]
                 })
-        except Exception as e: 
-             print(f"[Dashboard] Recent Logs Error: {e}")
+        except Exception as e:
+            print(f"[Dashboard] Recent Logs Error: {e}")
 
         # 6. Risky Assets
         risky_assets_data = []
@@ -593,7 +637,94 @@ async def get_dashboard_stats(
             {"name": "Linux", "value": lnx_count},
             {"name": "macOS", "value": mac_count},
         ]
-        
+
+        # 11. Security Posture & Compliance Score (real fleet posture + open alerts)
+        compliance_data = {"score": 100, "compliant": 0, "needsAttention": 0, "nonCompliant": 0}
+        try:
+            q_comp = select(Agent)
+            try:
+                q_comp = q_comp.where(Agent.IsPendingUninstall == False)
+            except Exception:
+                pass
+            if tenantId:
+                q_comp = q_comp.where(Agent.TenantId == tenantId)
+            comp_agents = (await db.execute(q_comp)).scalars().all()
+
+            open_alert_counts: dict[str, int] = {}
+            high_alert_agents: set[str] = set()
+            q_open_alerts = (
+                select(DetectionAlert.AgentId, DetectionRule.Severity, func.count(DetectionAlert.Id))
+                .outerjoin(DetectionRule, DetectionAlert.RuleId == DetectionRule.Id)
+                .where(DetectionAlert.Status.in_(["New", "Investigating", "Confirmed"]))
+                .group_by(DetectionAlert.AgentId, DetectionRule.Severity)
+            )
+            if tenantId:
+                q_open_alerts = q_open_alerts.where(DetectionAlert.TenantId == tenantId)
+            for a_id, sev, cnt in (await db.execute(q_open_alerts)).all():
+                if not a_id:
+                    continue
+                open_alert_counts[a_id] = open_alert_counts.get(a_id, 0) + int(cnt or 0)
+                if str(sev or "").lower() in ("critical", "high"):
+                    high_alert_agents.add(a_id)
+
+            if comp_agents:
+                compliant_n = 0
+                attention_n = 0
+                non_compliant_n = 0
+                score_sum = 0.0
+
+                for ag in comp_agents:
+                    risk_l = str(ag.RiskLevel or "").lower()
+                    threat_sc = int(ag.ThreatScore or 0)
+                    alerts_n = open_alert_counts.get(ag.AgentId, 0)
+                    is_high_alert = ag.AgentId in high_alert_agents
+                    outdated = bool(ag.Version and ag.Version != LATEST_AGENT_VERSION)
+
+                    # Score starts at 100 per device and deducts objective control/risk penalties
+                    ag_score = 100
+                    if not ag.DiskEncrypted:
+                        ag_score -= 15
+                    if not ag.RequireMtls:
+                        ag_score -= 10
+                    if outdated:
+                        ag_score -= 10
+                    if not ag.AutoPatchEnabled:
+                        ag_score -= 5
+                    if ag.IsIsolated:
+                        ag_score -= 30
+                    if threat_sc > 0:
+                        ag_score -= min(25, round(threat_sc * 0.5))
+                    if alerts_n > 0:
+                        ag_score -= min(20, alerts_n * 5)
+                    score_sum += max(0, ag_score)
+
+                    if ag.IsIsolated or risk_l in ("critical", "high") or threat_sc >= 60 or is_high_alert:
+                        non_compliant_n += 1
+                    elif (not ag.DiskEncrypted) or (not ag.RequireMtls) or outdated or threat_sc >= 25 or risk_l == "medium" or alerts_n > 0:
+                        attention_n += 1
+                    else:
+                        compliant_n += 1
+
+                total_n = len(comp_agents)
+                raw_pcts = [
+                    compliant_n * 100.0 / total_n,
+                    attention_n * 100.0 / total_n,
+                    non_compliant_n * 100.0 / total_n,
+                ]
+                floors = [int(p) for p in raw_pcts]
+                remainder = 100 - sum(floors)
+                for idx in sorted(range(3), key=lambda i: raw_pcts[i] - floors[i], reverse=True)[:remainder]:
+                    floors[idx] += 1
+
+                compliance_data = {
+                    "score": round(score_sum / total_n),
+                    "compliant": floors[0],
+                    "needsAttention": floors[1],
+                    "nonCompliant": floors[2],
+                }
+        except Exception as e:
+            print(f"[Dashboard] Compliance Error: {e}")
+
         return {
             "agents": {"total": total_agents, "online": online_agents, "offline": offline_agents},
             "metrics": {
@@ -619,7 +750,8 @@ async def get_dashboard_stats(
                 "globalScore": int(fleet_score),
                 "breakdown": productivity_breakdown
             },
-            "osDistribution": os_dist
+            "osDistribution": os_dist,
+            "compliance": compliance_data
         }
     except Exception as e:
         import traceback # type: ignore

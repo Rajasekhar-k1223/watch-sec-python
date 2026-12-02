@@ -233,3 +233,73 @@ async def unlock_entire_tenant(
     
     await db.commit()
     return {"status": "unlocked", "nodesAffected": len(agents), "tenant": tenant.Name}
+
+@router.post("/rollback-ransomware/{agent_id}")
+async def rollback_ransomware_vss(
+    agent_id: str,
+    drive_letter: str = "C",
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_active_user)
+):
+    """
+    [ENTERPRISE ROBUST REMEDIATION]
+    1-Click Ransomware Rollback: Reverts altered/encrypted files on the endpoint
+    using Windows Volume Shadow Copies (VSS) or Linux LVM snapshot.
+    """
+    from sqlalchemy import func
+    res_a = await db.execute(select(Agent).where(func.lower(Agent.AgentId) == func.lower(agent_id)))
+    agent = res_a.scalars().first()
+    if not agent:
+        raise HTTPException(status_code=404, detail="Agent not found")
+
+    if current_user.Role != "SuperAdmin" and agent.TenantId != current_user.TenantId:
+        raise HTTPException(status_code=403, detail="Access denied")
+
+    res_t = await db.execute(select(Tenant).where(Tenant.Id == agent.TenantId))
+    tenant = res_t.scalars().first()
+    if not tenant:
+        raise HTTPException(status_code=404, detail="Tenant record missing")
+
+    action = "RollbackRansomware"
+    params = {"DriveLetter": drive_letter.replace(":", "").strip().upper()}
+    timestamp = datetime.utcnow().isoformat()
+
+    machine_id = agent.MachineId or agent.AgentId
+    key = hashlib.sha256(tenant.ApiKey.encode() + machine_id.encode()).digest()
+    msg_parts = [str(action), json.dumps(params, sort_keys=True), str(timestamp)]
+    message = "|".join(msg_parts).encode('utf-8')
+    signature = hmac.new(key, message, hashlib.sha256).hexdigest()
+
+    payload = {
+        "action": action,
+        "params": params,
+        "timestamp": timestamp,
+        "signature": signature,
+        "policy_name": f"1-Click VSS Ransomware Rollback (By {current_user.Username})"
+    }
+
+    # Dispatch to all case room variants
+    await sio.emit("Remediation", payload, room=agent.AgentId)
+    await sio.emit("Remediation", payload, room=agent.AgentId.lower())
+    await sio.emit("Remediation", payload, room=agent.AgentId.upper())
+    await sio.emit("Remediation", payload, room=f"agent_{agent.AgentId}")
+
+    # Audit log
+    from ..db.models import AuditLog
+    audit = AuditLog(
+        TenantId=tenant.Id,
+        Actor=current_user.Username,
+        Action="1-Click Ransomware VSS Rollback",
+        Target=agent.AgentId,
+        Details=f"VSS snapshot rollback triggered on drive {drive_letter}:\\ by {current_user.Username}",
+        Timestamp=datetime.utcnow()
+    )
+    db.add(audit)
+    await db.commit()
+
+    return {
+        "status": "dispatched",
+        "message": f"1-Click Ransomware VSS Rollback command successfully dispatched to {agent.AgentId}",
+        "agentId": agent.AgentId,
+        "drive": drive_letter
+    }

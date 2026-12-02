@@ -59,13 +59,15 @@ async def login_for_access_token(
 
     # [AUDIT] Log Login
     from ..db.models import AuditLog # type: ignore
+    client_ip = request.headers.get("x-forwarded-for", "").split(",")[0].strip() or (request.client.host if request.client else "Unknown IP")
+    user_agent = request.headers.get("user-agent", "Unknown Browser")
     
     audit = AuditLog(
         TenantId=user.TenantId,
         Actor=user.Username,
         Action="User Login",
         Target="Auth System",
-        Details="External Login via /api/auth/login",
+        Details=f"Login from {client_ip} ({user_agent[:60]})",
         Timestamp=datetime.utcnow()
     )
     db.add(audit)

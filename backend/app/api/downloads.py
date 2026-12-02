@@ -1006,16 +1006,15 @@ async def download_exe_windows(key: str, db: AsyncSession = Depends(get_db)):
     if not tenant:
         raise HTTPException(status_code=401, detail="Invalid API Key")
 
-    # Serve the new Rust Agent executable for Windows
-    exe_path = "/opt/apps/monitorix/agent-rust/target/x86_64-pc-windows-gnu/release/monitorix-agent.exe"
-    
-    # Check if a specific Windows build exists (cross-compiled), otherwise fallback to the linux release build we just made
-    if not os.path.exists(exe_path):
-        exe_path = "/opt/apps/monitorix/agent-rust/target/release/monitorix-agent"
-
-    if not os.path.exists(exe_path):
-        file_dir = os.path.dirname(os.path.abspath(__file__))
-        exe_path = os.path.normpath(os.path.join(file_dir, "../../storage/AgentTemplate/win-x64/monitorix-agent.exe"))
+    # Serve the Authenticode-signed Rust Agent executable for Windows first
+    file_dir = os.path.dirname(os.path.abspath(__file__))
+    candidates = [
+        os.path.normpath(os.path.join(file_dir, "../../storage/AgentTemplate/win-x64/monitorix-agent.exe")),
+        "/opt/apps/monitorix/agent-rust/target/x86_64-pc-windows-gnu/release/monitorix-agent-signed.exe",
+        "/opt/apps/monitorix/agent-rust/target/x86_64-pc-windows-gnu/release/monitorix-agent.exe",
+        "/opt/apps/monitorix/agent-rust/target/release/monitorix-agent",
+    ]
+    exe_path = next((p for p in candidates if os.path.exists(p)), "")
     
     if not os.path.exists(exe_path):
         raise HTTPException(status_code=404, detail="Agent binary not found on server.")
@@ -1039,13 +1038,16 @@ async def get_installer_exe(key: str, format: Optional[str] = None, db: AsyncSes
     # Path to signed installer (Located in Storage Volume)
     # Path to signed installer (Located in AgentTemplate Root)
     # Priority: Standard Build Name -> Legacy V3 Name
-    base_template = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../AgentTemplate/win-x64"))
-    
+    file_dir = os.path.dirname(os.path.abspath(__file__))
+    base_template = os.path.abspath(os.path.join(file_dir, "../../AgentTemplate/win-x64"))
+    if not os.path.exists(base_template):
+        base_template = os.path.abspath(os.path.join(file_dir, "../../storage/AgentTemplate/win-x64"))
+
     installer_path = os.path.join(base_template, "monitorix-agent.exe")
     if not os.path.exists(installer_path):
         installer_path = os.path.join(base_template, "monitorix-setup-v3.exe")
-    
-    if not os.path.exists(installer_path):
+
+    if not os.path.exists(installer_path) and os.path.isdir(base_template):
         # Fallback to any exe
         for f in os.listdir(base_template):
             if f.endswith(".exe") and "vc_redist" not in f:

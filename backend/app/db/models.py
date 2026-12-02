@@ -177,8 +177,8 @@ class Agent(Base):
     UserLoginTime = Column(String(255), default="Unknown")
     
     # Versioning [NEW]
-    Version = Column(String(50), default="v4.2.5")
-    TargetVersion = Column(String(50), default="v4.2.5")
+    Version = Column(String(50), default="v4.2.6")
+    TargetVersion = Column(String(50), default="v4.2.6")
     
     # Telemetry [NEW]
     CpuUsage = Column(Float, default=0.0)

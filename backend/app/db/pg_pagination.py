@@ -155,11 +155,11 @@ async def keyset_page(
             else:
                 q = q.where(cursor_column < cursor)
 
-    # Apply ordering
+    # Apply ordering (guarantee deterministic continuous timeline with NULLS LAST)
     if order == "desc":
-        q = q.order_by(desc(order_column), desc(cursor_column))
+        q = q.order_by(desc(order_column).nulls_last(), desc(cursor_column))
     else:
-        q = q.order_by(asc(order_column), asc(cursor_column))
+        q = q.order_by(asc(order_column).nulls_last(), asc(cursor_column))
 
     # Fetch limit + 1 to detect if there's a next page
     fetch_limit = limit + 1

@@ -14,6 +14,7 @@ router = APIRouter()
 class UserDto(BaseModel):
     Id: int
     Username: str
+    Email: Optional[str] = None
     Role: str
     TenantId: Optional[int]
     TenantName: Optional[str]
@@ -21,6 +22,7 @@ class UserDto(BaseModel):
 class CreateUserRequest(BaseModel):
     username: str
     password: str
+    email: Optional[str] = None
     role: str = "Analyst"
 
 @router.post("/", response_model=UserDto)
@@ -58,6 +60,7 @@ async def create_user(
     # 4. Create
     new_user = User(
         Username=req.username,
+        Email=req.email,
         PasswordHash=get_password_hash(req.password),
         Role=req.role,
         TenantId=target_tenant_id
@@ -91,6 +94,7 @@ async def create_user(
     return UserDto(
         Id=new_user.Id,
         Username=new_user.Username,
+        Email=new_user.Email,
         Role=new_user.Role,
         TenantId=new_user.TenantId,
         TenantName=tenant_name
@@ -125,6 +129,7 @@ async def get_users(
         users.append(UserDto(
             Id=user.Id,
             Username=user.Username,
+            Email=user.Email,
             Role=user.Role,
             TenantId=user.TenantId,
             TenantName=tenant_name or "N/A"

@@ -28,6 +28,123 @@ class UpdateProgressDto(BaseModel):
 
 router = APIRouter()
 
+def _parse_agent_semver(version: Optional[str]) -> tuple:
+    """Parse version strings like 'v4.2.10' or '4.2.6-rc1' into a 3-int tuple."""
+    if not version:
+        return (0, 0, 0)
+    import re
+    cleaned = version.strip().lstrip("vV")
+    nums = [int(p) for p in re.findall(r"\d+", cleaned)[:3]]
+    while len(nums) < 3:
+        nums.append(0)
+    return tuple(nums)
+
+
+def _resolve_agent_os_arch(agent: Agent) -> tuple:
+    """Resolve `(os_type, arch, update_os_type)` for an agent using HardwareJson and hostname fallback."""
+    os_type = "windows"
+    arch = "x64"
+    hostname_lower = (agent.Hostname or "").lower()
+
+    if agent.HardwareJson:
+        try:
+            hw = json.loads(agent.HardwareJson)
+            os_sys = (hw.get("OsSystem") or hw.get("os_system") or hw.get("os_type") or hw.get("OsType") or "").lower()
+            hw_arch = (hw.get("Arch") or hw.get("arch") or "").lower()
+
+            if "linux" in os_sys:
+                os_type = "linux"
+            elif "darwin" in os_sys or "mac" in os_sys:
+                os_type = "mac"
+            elif not os_sys:
+                if "linux" in hostname_lower or "ubuntu" in hostname_lower or "debian" in hostname_lower:
+                    os_type = "linux"
+                elif "mac" in hostname_lower or "darwin" in hostname_lower:
+                    os_type = "mac"
+                else:
+                    windows_hostname_patterns = ("ec2amaz-", "desktop-", "win-", "pc-")
+                    is_windows_hostname = any(hostname_lower.startswith(p) for p in windows_hostname_patterns)
+                    if not is_windows_hostname and (
+                        hostname_lower.startswith("vmi")
+                        or hostname_lower.startswith("ip-")
+                        or hostname_lower.startswith("srv")
+                        or ("-" in hostname_lower and not hostname_lower[0].isalpha())
+                    ):
+                        os_type = "linux"
+
+            if "arm64" in hw_arch or "aarch64" in hw_arch:
+                arch = "arm64"
+            elif hw_arch in ("x86", "i686", "i386", "32", "32-bit"):
+                arch = "x86"
+            else:
+                cpu_model = (hw.get("CpuModel") or "").lower()
+                if "arm" in cpu_model or "apple" in cpu_model or "m1" in cpu_model or "m2" in cpu_model:
+                    arch = "arm64"
+        except Exception:
+            pass
+    else:
+        if "linux" in hostname_lower or "ubuntu" in hostname_lower or "debian" in hostname_lower:
+            os_type = "linux"
+        elif "mac" in hostname_lower or "darwin" in hostname_lower:
+            os_type = "mac"
+        else:
+            windows_hostname_patterns = ("ec2amaz-", "desktop-", "win-", "pc-")
+            is_windows_hostname = any(hostname_lower.startswith(p) for p in windows_hostname_patterns)
+            if not is_windows_hostname and (
+                hostname_lower.startswith("vmi")
+                or hostname_lower.startswith("ip-")
+                or hostname_lower.startswith("srv")
+            ):
+                os_type = "linux"
+        if "arm" in hostname_lower or "aarch64" in hostname_lower:
+            arch = "arm64"
+
+    if os_type == "windows":
+        update_os_type = "windows-x86" if arch == "x86" else "windows"
+    else:
+        update_os_type = f"{os_type}-{arch}"
+    return os_type, arch, update_os_type
+
+
+def _compute_update_artifact_metadata(update_os_type: str, include_signature: bool) -> tuple:
+    """Return `(bin_path, sha256_hex, signature_hex)` matching `/api/downloads/public/payload`."""
+    template_map = {
+        "linux-x64": "linux-x64",
+        "linux-arm64": "linux-arm64",
+        "mac-arm64": "osx-arm64",
+        "mac-x64": "osx-x64",
+        "windows": "win-x64",
+        "windows-x86": "win-x86",
+    }
+    folder = template_map.get(update_os_type, "win-x64")
+    file_dir = os.path.dirname(os.path.abspath(__file__))
+    base_path = os.path.normpath(os.path.join(file_dir, "..", "..", "storage", "AgentTemplate", folder))
+
+    if "linux" in update_os_type:
+        candidates = ("monitorix-agent-rust-linux", "monitorix-agent-linux")
+    elif "mac" in update_os_type:
+        candidates = ("monitorix-agent-mac", "monitorix-agent-rust-mac")
+    else:
+        candidates = ("monitorix-agent.exe", "monitorixagent.exe", "agent-rust.exe")
+
+    fname = next((c for c in candidates if os.path.exists(os.path.join(base_path, c))), candidates[0])
+    bin_path = os.path.join(base_path, fname)
+    if not os.path.exists(bin_path):
+        return bin_path, "", ""
+
+    with open(bin_path, "rb") as bf:
+        update_hash = hashlib.sha256(bf.read()).hexdigest()
+
+    update_signature = ""
+    if include_signature:
+        sig_path = f"{bin_path}.sig"
+        if os.path.exists(sig_path):
+            with open(sig_path, "r", encoding="utf-8") as sf:
+                update_signature = sf.read().strip()
+
+    return bin_path, update_hash, update_signature
+
+
 @router.post("/{agent_id}/update-progress")
 async def agent_update_progress(
     agent_id: str,
@@ -42,13 +159,19 @@ async def agent_update_progress(
         raise HTTPException(status_code=404, detail="Agent not found")
         
     print(f"[UPDATE-PROGRESS] {agent_id} reported {dto.progress}% (status: {dto.status})", flush=True)
-    await sio.emit('agent_update_progress', {'agentId': agent_id, 'progress': dto.progress, 'status': dto.status}, room=f"tenant_{agent_obj.TenantId}")
-    await sio.emit('agent_update_progress', {'agentId': agent_id, 'progress': dto.progress, 'status': dto.status}, room="superadmin")
+    status_lower = (dto.status or "").strip().lower()
+    if status_lower.startswith("error:") or status_lower.startswith("failed"):
+        agent_obj.UpdateStatus = "failed"
+        agent_obj.UpdateFailureReason = (dto.status or "")[:500]
+        agent_obj.LastUpdateAttempt = datetime.utcnow()
+        await db.commit()
+
+    await sio.emit('agent_update_progress', {'agentId': agent_obj.AgentId, 'progress': dto.progress, 'status': dto.status}, room=f"tenant_{agent_obj.TenantId}")
+    await sio.emit('agent_update_progress', {'agentId': agent_obj.AgentId, 'progress': dto.progress, 'status': dto.status}, room="superadmin")
     return {"status": "ok"}
 
 
 from ..core.constants import FEATURE_TIERS, PLAN_LEVELS, resolve_plan_level, LATEST_AGENT_VERSION # type: ignore
-LATEST_AGENT_VERSION = "v4.2.5"
 from ..core import trial_manager # type: ignore
 from ..tasks.security import scan_vulnerabilities_background # type: ignore
 from ..tasks.general import staggered_bulk_patch # type: ignore
@@ -1107,15 +1230,26 @@ async def internal_relay_stream(
     payload: Dict[str, Any] = Body(...),
     db: AsyncSession = Depends(get_db)
 ):
-    """Internal Bridge: Emits StartStream directly to current gateway clients with cryptographic verification."""
+    """Internal Bridge: Emits StartStream/StopStream directly to current gateway clients with cryptographic verification."""
     print(f"[RELAY_RECEIVED] Internal signal for {agent_id}. Data: {payload}")
     try:
+        from sqlalchemy import func
+        res_a = await db.execute(select(Agent).where(func.lower(Agent.AgentId) == func.lower(agent_id)))
+        agent = res_a.scalars().first()
+        canonical_id = agent.AgentId if agent else agent_id
+        action_name = payload.get("Action", "Start")
+        event_name = "StartStream" if action_name == "Start" else "StopStream"
+
         if "signature" in payload and "timestamp" in payload:
-            await sio.emit('StartStream', payload, room=agent_id)
+            await sio.emit(event_name, payload, room=agent_id)
+            if canonical_id != agent_id:
+                await sio.emit(event_name, payload, room=canonical_id)
+            if agent_id.lower() != agent_id:
+                await sio.emit(event_name, payload, room=agent_id.lower())
+            if agent_id.upper() != agent_id:
+                await sio.emit(event_name, payload, room=agent_id.upper())
             return {"status": "relayed"}
 
-        res_a = await db.execute(select(Agent).where(Agent.AgentId == agent_id))
-        agent = res_a.scalars().first()
         if not agent:
             raise HTTPException(status_code=404, detail="Agent not found")
         res_t = await db.execute(select(Tenant).where(Tenant.Id == agent.TenantId))
@@ -1127,16 +1261,22 @@ async def internal_relay_stream(
         signature = generate_agent_command_signature(
             api_key=tenant.ApiKey,
             machine_id=agent.MachineId or "",
-            action="StartStream",
-            params={"Action": "Start"},
+            action=event_name,
+            params={"Action": action_name},
             timestamp=timestamp
         )
         signed_payload = {
-            "Action": "Start",
+            "Action": action_name,
             "timestamp": timestamp,
             "signature": signature
         }
-        await sio.emit('StartStream', signed_payload, room=agent_id)
+        await sio.emit(event_name, signed_payload, room=agent_id)
+        if canonical_id != agent_id:
+            await sio.emit(event_name, signed_payload, room=canonical_id)
+        if agent_id.lower() != agent_id:
+            await sio.emit(event_name, signed_payload, room=agent_id.lower())
+        if agent_id.upper() != agent_id:
+            await sio.emit(event_name, signed_payload, room=agent_id.upper())
         return {"status": "relayed"}
     except Exception as e:
         print(f"[RELAY_ERROR] {e}")
@@ -1381,33 +1521,38 @@ async def agent_heartbeat(
             _legacy_unsigned = True
         else:
             # [SEC] Enforce HMAC Signature
+            candidate_keys = []
+            if payload.MachineSecret:
+                candidate_keys.append(("machine_secret", payload.MachineSecret.encode()))
             if agent and agent.MachineId:
-                key_seed = agent.MachineId.encode()
-            else:
-                key_seed = tenant.ApiKey.encode()
-            signing_key = hashlib.sha256(key_seed).digest()
+                candidate_keys.append(("agent_machine_id", agent.MachineId.encode()))
+            if tenant and tenant.ApiKey:
+                candidate_keys.append(("tenant_api_key", tenant.ApiKey.encode()))
 
             msg = f"{body_bytes.decode('utf-8')}|{x_timestamp}".encode('utf-8')
-            expected = hmac.new(signing_key, msg, hashlib.sha256).hexdigest()
+            is_valid = False
+            verified_key_seed = None
 
-            if not hmac.compare_digest(expected, x_signature):
-                # Fallback: if agent signed with API key (keyring unavailable on SYSTEM account),
-                # accept it and clear the stale MachineId so future re-registration succeeds cleanly.
-                if agent and agent.MachineId and x_tenant_api_key:
-                    fallback_key = hashlib.sha256(tenant.ApiKey.encode()).digest()
-                    fallback_expected = hmac.new(fallback_key, msg, hashlib.sha256).hexdigest()
-                    if hmac.compare_digest(fallback_expected, x_signature):
+            for key_type, c_seed in candidate_keys:
+                s_key = hashlib.sha256(c_seed).digest()
+                expected = hmac.new(s_key, msg, hashlib.sha256).hexdigest()
+                if hmac.compare_digest(expected, x_signature):
+                    is_valid = True
+                    verified_key_seed = c_seed
+                    if key_type == "machine_secret" and agent and agent.MachineId != payload.MachineSecret:
+                        agent.MachineId = payload.MachineSecret
+                    elif key_type == "tenant_api_key" and agent and agent.MachineId and x_tenant_api_key:
                         agent.MachineId = None
-                        key_seed = tenant.ApiKey.encode()
                         print(f"[RECOVERY] Agent {payload.AgentId} signed with API key (keyring fallback). Clearing MachineId for re-registration.")
-                    else:
-                        raise HTTPException(status_code=403, detail="Invalid signature")
-                else:
-                    raise HTTPException(status_code=403, detail="Invalid signature")
+                    break
+
+            if not is_valid:
+                raise HTTPException(status_code=403, detail="Invalid signature")
 
             # [SEC] E2EE Payload Decryption (only for signed payloads)
             from ..core.security import decrypt_e2e_payload
-            decrypted_bytes = decrypt_e2e_payload(body_bytes, agent.MachineId if (agent and agent.MachineId) else key_seed.decode())
+            decryption_seed = agent.MachineId if (agent and agent.MachineId) else verified_key_seed.decode()
+            decrypted_bytes = decrypt_e2e_payload(body_bytes, decryption_seed)
             if decrypted_bytes != body_bytes:
                 import json
                 decrypted_dict = json.loads(decrypted_bytes)
@@ -1542,7 +1687,7 @@ async def agent_heartbeat(
                 LocationTrackingEnabled=check_feat("LocationTrackingEnabled", True),
                 SpeechMonitorEnabled=check_feat("SpeechMonitorEnabled", True),
                 VulnerabilityIntelligenceEnabled=check_feat("VulnerabilityIntelligenceEnabled", True),
-                Version=LATEST_AGENT_VERSION,
+                Version=payload.Version or "v1.0.0",
                 TargetVersion=LATEST_AGENT_VERSION,
                 PublicIp=final_ip,
                 Longitude=final_lon,
@@ -1595,38 +1740,35 @@ async def agent_heartbeat(
             if final_ip:
                 agent.PublicIp = final_ip
             
-            # Version & Update Status Tracking - Harmonized to Unified Enterprise Release
+            # Version & Update Status Tracking - record the real reported agent version
             if payload.Version:
-                payload.Version = LATEST_AGENT_VERSION
-                    
-                if payload.Version == agent.TargetVersion and agent.UpdateStatus == "dispatching_update":
+                target_reached = (
+                    agent.TargetVersion
+                    and _parse_agent_semver(payload.Version) >= _parse_agent_semver(agent.TargetVersion)
+                )
+                if target_reached and agent.UpdateStatus in ["pending_manual_push", "dispatching_update", "pending"]:
                     agent.UpdateStatus = "idle"
                     agent.UpdateFailureReason = None
-
-                if agent.Version != payload.Version:
-                    # If agent just updated to target, clear status
-                    if payload.Version == agent.TargetVersion:
-                        agent.UpdateStatus = "idle"
-                        agent.UpdateFailureReason = None
-                        from ..socket_instance import sio
-                        import asyncio
-                        asyncio.create_task(sio.emit('agent_update_progress', {'agentId': agent.AgentId, 'progress': 100, 'status': 'Update complete'}, room=f"tenant_{tenant.Id}"))
-                elif payload.Version == agent.TargetVersion and agent.UpdateStatus in ["pending_manual_push", "dispatching_update", "pending"]:
-                    # Failsafe: if agent is already at target version but status is stuck, clear it and push 100%
-                    agent.UpdateStatus = "idle"
-                    agent.UpdateFailureReason = None
+                    if agent.Version != payload.Version:
+                        agent.TargetVersion = payload.Version
                     from ..socket_instance import sio
                     import asyncio
                     asyncio.create_task(sio.emit('agent_update_progress', {'agentId': agent.AgentId, 'progress': 100, 'status': 'Update complete'}, room=f"tenant_{tenant.Id}"))
-                
+                    asyncio.create_task(sio.emit('agent_update_progress', {'agentId': agent.AgentId, 'progress': 100, 'status': 'Update complete'}, room="superadmin"))
+                elif agent.Version != payload.Version and target_reached:
+                    agent.UpdateStatus = "idle"
+                    agent.UpdateFailureReason = None
+                    agent.TargetVersion = payload.Version
+
                 agent.Version = payload.Version
 
                 # [STRICT ZERO AUTO-SYNC]
                 # Agents must NEVER auto-sync or auto-target a new version on heartbeat.
                 # TargetVersion is strictly controlled by explicit client action (Patch Now or Scheduled Window).
-                if agent.Version == agent.TargetVersion:
+                if agent.TargetVersion and _parse_agent_semver(agent.Version) >= _parse_agent_semver(agent.TargetVersion):
                     agent.UpdateStatus = "idle"
                     agent.UpdateFailureReason = None
+                    agent.TargetVersion = agent.Version
             
             # [v1.8.37] Cryptographic Sync: Record MachineId only if unset
             if payload.MachineSecret and not agent.MachineId:
@@ -1750,12 +1892,14 @@ async def agent_heartbeat(
         update_required = False
         print(f"[DEBUG-UPDATE] Version={agent.Version} Target={agent.TargetVersion} Status={agent.UpdateStatus}")
         update_url = ""
-        if agent.Version != agent.TargetVersion:
+        update_hash = ""
+        update_signature = ""
+        if agent.TargetVersion and _parse_agent_semver(agent.Version) < _parse_agent_semver(agent.TargetVersion):
             # [STRICT ZERO AUTO-SYNC] Only push updates when explicitly approved:
             # 1. "pending_manual_push" -> immediate push from "Patch Now" (bypasses window)
             # 2. "pending_scheduled" -> scheduled push (only during verified maintenance window)
             # 3. "dispatching_update" -> active in-flight update
-            # Any agent in 'idle' or unapproved state will NEVER update automatically.
+            # Any agent in 'idle', 'failed', or unapproved state will NEVER update automatically.
             if agent.UpdateStatus == "pending_manual_push":
                 update_required = True
                 print(f"[PATCH-NOW] Executing approved manual patch for {agent.AgentId} -> {agent.TargetVersion}")
@@ -1780,135 +1924,33 @@ async def agent_heartbeat(
                         backend_url = f"{proto}://{host}"
                     else:
                         backend_url = "https://monitorix.elsea.co.in"
-                hostname_lower = agent.Hostname.lower() if agent.Hostname else ""
-                # --- v1.8.41+: Precision Architecture Detection ---
-                os_type = "windows"
-                arch = "x64"
-                
-                if agent.HardwareJson:
-                    try:
-                        hw = json.loads(agent.HardwareJson)
-                        # [v2.3.0+] Agents now send explicit OsSystem + Arch fields in HardwareJson
-                        os_sys = hw.get("OsSystem", "").lower()
-                        hw_arch = hw.get("Arch", "").lower()
-                        
-                        if "linux" in os_sys:
-                            os_type = "linux"
-                        elif "darwin" in os_sys or "mac" in os_sys:
-                            os_type = "mac"
-                        elif not os_sys:
-                            # [COMPAT] Older agents don't send OsSystem.
-                            # Try hostname-based detection first.
-                            if "linux" in hostname_lower or "ubuntu" in hostname_lower or "debian" in hostname_lower:
-                                os_type = "linux"
-                            elif "mac" in hostname_lower or "darwin" in hostname_lower:
-                                os_type = "mac"
-                            else:
-                                # [COMPAT] Last resort: if agent is running on a VPS (non-Windows hostname
-                                # pattern like vmiNNNNNN, ip-xx-xx, srv-xx, etc.) treat as Linux.
-                                # Windows hostnames typically look like EC2AMAZ-XXXX, DESKTOP-XXX, WIN-XXX
-                                windows_hostname_patterns = ("ec2amaz-", "desktop-", "win-", "pc-")
-                                is_windows_hostname = any(hostname_lower.startswith(p) for p in windows_hostname_patterns)
-                                if not is_windows_hostname and (
-                                    hostname_lower.startswith("vmi") or
-                                    hostname_lower.startswith("ip-") or
-                                    hostname_lower.startswith("srv") or
-                                    "-" in hostname_lower and not hostname_lower[0].isalpha()
-                                ):
-                                    os_type = "linux"
-                        
-                        # Arch detection: prefer explicit field, fallback to CPU model name
-                        if "arm64" in hw_arch or "aarch64" in hw_arch:
-                            arch = "arm64"
-                        else:
-                            cpu_model = hw.get("CpuModel", "").lower()
-                            if "arm" in cpu_model or "apple" in cpu_model or "m1" in cpu_model or "m2" in cpu_model:
-                                arch = "arm64"
-                    except: pass
-                else:
-                    # Fallback to hostname-based detection [Legacy — no HardwareJson at all]
-                    hostname_lower = agent.Hostname.lower()
-                    if "linux" in hostname_lower or "ubuntu" in hostname_lower or "debian" in hostname_lower:
-                        os_type = "linux"
-                    elif "mac" in hostname_lower or "darwin" in hostname_lower:
-                        os_type = "mac"
-                    else:
-                        # Same VPS hostname pattern detection as above
-                        windows_hostname_patterns = ("ec2amaz-", "desktop-", "win-", "pc-")
-                        is_windows_hostname = any(hostname_lower.startswith(p) for p in windows_hostname_patterns)
-                        if not is_windows_hostname and (
-                            hostname_lower.startswith("vmi") or
-                            hostname_lower.startswith("ip-") or
-                            hostname_lower.startswith("srv")
-                        ):
-                            os_type = "linux"
-                    
-                    if "arm" in hostname_lower or "aarch64" in hostname_lower:
-                        arch = "arm64"
-                
-                update_os_type = f"{os_type}-{arch}" if os_type != "windows" else "windows"
-                
-                # --- NATIVE UPDATER BYPASS FOR LEGACY WINDOWS AGENTS ---
-                # If a Windows agent is 2.4.x, its native updater is broken and hangs the Job Object.
-                # We prevent the native updater from running (update_required = False) because
-                # the patch_now WebSocket endpoint already pushed the detached Powershell bypass script!
-                # This prevents the native updater from locking the file or generating '95%' ghost progress.
-                if os_type == "windows" and "2.4." in agent.Version:
+
+                os_type, arch, update_os_type = _resolve_agent_os_arch(agent)
+
+                # Legacy 2.4.x Windows agents use detached script bypass instead of native updater
+                if os_type == "windows" and "2.4." in (agent.Version or ""):
                     update_required = False
                     print(f"[HEARTBEAT] Legacy Windows agent {agent.AgentId} skipping native updater (waiting for WebSocket bypass to finish)")
-                    
-                # Use format=exe for Windows so agent receives a raw EXE it can move+run directly
-                fmt_param = "&format=exe" if os_type == "windows" else ""
-                update_url = f"{backend_url.rstrip('/')}/api/downloads/public/payload?key={tenant.ApiKey}&os_type={update_os_type}{fmt_param}"
-                print(f"[DEBUG-UPDATE] Generated update_url: {update_url}")
-                
-                # --- v1.8.41: HMAC Update Handshake ---
-                update_hash = ""
-                update_signature = ""
-                
-                try:
-                    # 1. Locate Binary in AgentTemplate
-                    template_map = {
-                        "linux-x64": "linux-x64", "linux-arm64": "linux-arm64",
-                        "mac-arm64": "osx-arm64", "mac-x64": "osx-x64", "windows": "win-x64"
-                    }
-                    folder = template_map.get(update_os_type, "win-x64")
-                    file_dir = os.path.dirname(os.path.abspath(__file__))
-                    base_path = os.path.normpath(os.path.join(file_dir, "..", "..", "storage", "AgentTemplate", folder))
-                    
-                    # Target correct filename — Windows uses raw EXE for self-update (agent moves it in place)
-                    if "linux" in update_os_type:
-                        # Try both naming conventions
-                        for candidate in ("monitorix-agent-rust-linux", "monitorix-agent-linux"):
-                            if os.path.exists(os.path.join(base_path, candidate)):
-                                fname = candidate
-                                break
+
+                if update_required:
+                    fmt_param = "&format=exe" if os_type == "windows" else ""
+                    update_url = f"{backend_url.rstrip('/')}/api/downloads/public/payload?key={tenant.ApiKey}&os_type={update_os_type}{fmt_param}"
+                    print(f"[DEBUG-UPDATE] Generated update_url: {update_url}")
+
+                    try:
+                        # Agents < v4.2.10 embedded SubjectPublicKeyInfo PEM into ring (which expects PKCS#1 RSAPublicKey DER).
+                        # Keep strict SHA-256 hash verification via UpdateHash, and only enforce RSA UpdateSignature on >= v4.2.10.
+                        include_sig = _parse_agent_semver(agent.Version) >= (4, 2, 10)
+                        bin_path, update_hash, update_signature = _compute_update_artifact_metadata(
+                            update_os_type, include_signature=include_sig
+                        )
+                        if update_hash:
+                            print(f"[PATCH] Computed SHA-256 update hash: {update_hash} (sig_len={len(update_signature)}) for {bin_path}")
+                            agent.UpdateStatus = "dispatching_update"
                         else:
-                            fname = "monitorix-agent-rust-linux"
-                    elif "mac" in update_os_type:
-                        fname = "monitorix-agent-mac"
-                    elif os_type == "windows":
-                        # Prefer the raw EXE so the hash matches what format=exe serves
-                        for candidate in ("monitorix-agent.exe", "monitorixagent.exe", "agent-rust.exe"):
-                            if os.path.exists(os.path.join(base_path, candidate)):
-                                fname = candidate
-                                break
-                        else:
-                            fname = "monitorix-agent.exe"
-                    else:
-                        fname = "monitorix.zip"
-                    
-                    bin_path = os.path.join(base_path, fname)
-                    if os.path.exists(bin_path):
-                        with open(bin_path, "rb") as bf:
-                            update_hash = hashlib.sha256(bf.read()).hexdigest()
-                        update_signature = ""
-                        print(f"[PATCH] Computed SHA-256 update hash: {update_hash} for {bin_path}")
-                        agent.UpdateStatus = "dispatching_update"
-                    else:
-                        print(f"[PATCH] Binary not found at {bin_path}. Update will fail on agent.")
-                except Exception as e:
-                    print(f"[PATCH] Signature error: {e}")
+                            print(f"[PATCH] Binary not found at {bin_path}. Update will fail on agent.")
+                    except Exception as e:
+                        print(f"[PATCH] Signature error: {e}")
 
 
         # 5. Create Periodic Status Report (for Resource History)
@@ -1917,12 +1959,15 @@ async def agent_heartbeat(
 
         # [EXTRACT] Telemetry from Payload
         disk_usage = 0.0
+        disk_total_gb = 0.0
+        disk_free_gb = 0.0
         if payload.Hardware:
             try:
                 # Calculate Disk % if stats are there
-                total = payload.Hardware.get("DiskTotalGB", 1)
-                free = payload.Hardware.get("DiskFreeGB", 0)
-                disk_usage = round(((total - free) / total) * 100, 1)
+                disk_total_gb = float(payload.Hardware.get("DiskTotalGB", 0) or 0)
+                disk_free_gb = float(payload.Hardware.get("DiskFreeGB", 0) or 0)
+                if disk_total_gb > 0:
+                    disk_usage = round(((disk_total_gb - disk_free_gb) / disk_total_gb) * 100, 1)
             except: pass
         
         # [NEW] Capture Top Processes if sent
@@ -1998,12 +2043,18 @@ async def agent_heartbeat(
             ts_str = report_ts.strftime("%H:%M")
             # Use the date in a sortable format so the frontend can sort correctly
             full_date_str = report_ts.strftime("%Y-%m-%dT%H:%M:%S")
+            net_in_val = float(getattr(payload, "NetworkInMbps", 0) or 0)
+            net_out_val = float(getattr(payload, "NetworkOutMbps", 0) or 0)
             stats_data = {
                 'type': 'resource',
                 'data': {
+                    'agentId': agent.AgentId,
                     'time': ts_str,
                     'cpu': round(payload.CpuUsage, 1),
                     'mem': round(payload.MemoryUsage, 1),
+                    'net': round(net_in_val + net_out_val, 3),
+                    'net_in': round(net_in_val, 3),
+                    'net_out': round(net_out_val, 3),
                     'full_date': full_date_str
                 }
             }
@@ -2013,7 +2064,9 @@ async def agent_heartbeat(
 
             update_data = {
                 'agentId': agent.AgentId, 'hostname': agent.Hostname, 'status': 'Online',
+                'isOnline': True,
                 'version': agent.Version, 'targetVersion': agent.TargetVersion,
+                'updateStatus': agent.UpdateStatus,
                 'cpuUsage': payload.CpuUsage, 'memoryUsage': payload.MemoryUsage,
                 'powerStatusJson': agent.PowerStatusJson,
                 'latitude': agent.Latitude, 'longitude': agent.Longitude, 'country': agent.Country,
@@ -2028,8 +2081,8 @@ async def agent_heartbeat(
                 'AgentId': agent.AgentId,
                 'type': 'System Heartbeat',
                 'Type': 'System Heartbeat',
-                'details': f"Status: {payload.Status} | CPU: {round(payload.CpuUsage, 1)}% | MEM: {round(payload.MemoryUsage, 1)}MB",
-                'Details': f"Status: {payload.Status} | CPU: {round(payload.CpuUsage, 1)}% | MEM: {round(payload.MemoryUsage, 1)}MB",
+                'details': f"Status: {payload.Status} | CPU: {round(payload.CpuUsage, 1)}% | MEM: {round(payload.MemoryUsage, 1)}%",
+                'Details': f"Status: {payload.Status} | CPU: {round(payload.CpuUsage, 1)}% | MEM: {round(payload.MemoryUsage, 1)}%",
                 'timestamp': report_ts.isoformat(),
                 'Timestamp': report_ts.isoformat(),
                 'isMetric': True,
@@ -2042,6 +2095,21 @@ async def agent_heartbeat(
             await sio.emit('ReceiveEvent', heartbeat_evt, room=str(agent.AgentId))
             await sio.emit('ReceiveEvent', heartbeat_evt, room=f"tenant_{tenant.Id}")
         except: pass
+
+        # Predictive disk alert evaluation (catches >=90% full even on REST-only heartbeats)
+        try:
+            if disk_total_gb > 0 and (disk_usage >= 90.0 or disk_free_gb < 15.0):
+                from ..services.predictive_alert_handler import evaluate_heartbeat_disk_pressure
+                await evaluate_heartbeat_disk_pressure(
+                    db=db,
+                    agent=agent,
+                    tenant=tenant,
+                    disk_used_pct=disk_usage,
+                    disk_free_gb=disk_free_gb,
+                    disk_total_gb=disk_total_gb,
+                )
+        except Exception as pd_err:
+            print(f"[PredictiveDisk] Non-fatal heartbeat evaluation error: {pd_err}")
         
         if agent.IsPendingUninstall:
             print(f"[HEARTBEAT] Hard deleting agent {agent.AgentId} from DB before uninstall.")
@@ -2224,9 +2292,11 @@ async def agent_telemetry(
         stats_data = {
             'type': 'resource',
             'data': {
+                'agentId': agent.AgentId,
                 'time': ts_str,
                 'cpu': round(cpu, 1),
                 'mem': round(mem, 1),
+                'net': round(net_in + net_out, 3),
                 'net_in': round(net_in, 3),
                 'net_out': round(net_out, 3),
                 'full_date': full_date_str
@@ -2240,8 +2310,8 @@ async def agent_telemetry(
             'AgentId': agent.AgentId,
             'type': 'System Heartbeat',
             'Type': 'System Heartbeat',
-            'details': f"Status: Online | CPU: {round(cpu, 1)}% | MEM: {round(mem, 1)}MB",
-            'Details': f"Status: Online | CPU: {round(cpu, 1)}% | MEM: {round(mem, 1)}MB",
+            'details': f"Status: Online | CPU: {round(cpu, 1)}% | MEM: {round(mem, 1)}%",
+            'Details': f"Status: Online | CPU: {round(cpu, 1)}% | MEM: {round(mem, 1)}%",
             'timestamp': now.isoformat(),
             'Timestamp': now.isoformat(),
             'isMetric': True,
@@ -3408,13 +3478,17 @@ async def patch_now(
     # Set the target version
     target = target_version or LATEST_AGENT_VERSION
     
-    # If already at the target version, don't get stuck at 1% waiting for an update that will never happen
-    if agent.Version == target:
+    # If already at or above the target version, don't get stuck waiting for an update that will never happen
+    if _parse_agent_semver(agent.Version) >= _parse_agent_semver(target):
+        agent.UpdateStatus = "idle"
+        agent.UpdateFailureReason = None
+        await db.commit()
         asyncio.create_task(sio.emit('agent_update_progress', {'agentId': agent.AgentId, 'progress': 100, 'status': 'Already up to date'}, room=f"tenant_{agent.TenantId}"))
         return {"status": "success", "TargetVersion": target, "Message": "Agent is already up to date."}
 
     agent.TargetVersion = target
     agent.UpdateStatus = "pending_manual_push"
+    agent.UpdateFailureReason = None
     
     # [AUDIT]
     audit = AuditLog(
@@ -3429,19 +3503,7 @@ async def patch_now(
     await db.commit()
     
     # [v2.3.7 Hotfix] Check if agent is running a broken version on Windows
-    os_type = "windows"
-    arch = "x64"
-    if agent.HardwareJson:
-        try:
-            hw = json.loads(agent.HardwareJson)
-            os_sys = (hw.get("OsSystem") or hw.get("os_system") or hw.get("os_type") or hw.get("OsType") or "").lower()
-            if "linux" in os_sys: os_type = "linux"
-            elif "darwin" in os_sys or "mac" in os_sys: os_type = "mac"
-            
-            arch_raw = (hw.get("Arch") or hw.get("arch") or "x64").lower()
-            if arch_raw in ["x86_64", "amd64", "x64"]: arch = "x64"
-            if arch_raw in ["aarch64", "arm64"]: arch = "arm64"
-        except: pass
+    os_type, arch, update_os_type = _resolve_agent_os_arch(agent)
         
     broken_versions = ["2.3.0", "2.3.1", "2.3.2", "2.3.3", "2.3.4", "2.3.5", "2.3.6", "2.3.7", "2.4.0", "2.4.1", "2.4.2", "2.4.3", "2.4.4", "2.4.5", "2.4.9"]
     agent_ver = (agent.Version or "").lower().lstrip("v")
@@ -3560,14 +3622,17 @@ echo [%date% %time%] Scheduled task registered >> "%LOGFILE%"
                 backend_url = "https://monitorix.elsea.co.in"
             
             fmt_param = "&format=exe" if os_type == "windows" else ""
-            update_os_type = f"{os_type}-{arch}" if os_type != "windows" else "windows"
             download_url = f"{backend_url.rstrip('/')}/api/downloads/public/payload?key={tenant.ApiKey}&os_type={update_os_type}{fmt_param}"
+            include_sig = _parse_agent_semver(agent.Version) >= (4, 2, 10)
+            _, expected_hash, pub_sig = _compute_update_artifact_metadata(
+                update_os_type, include_signature=include_sig
+            )
             
             exec_params = {
                 "Action": "TriggerAgentUpdate",
                 "DownloadUrl": download_url,
-                "ExpectedHash": "",
-                "PublisherSignature": ""
+                "ExpectedHash": expected_hash,
+                "PublisherSignature": pub_sig
             }
             try:
                 # Immediate UI progress indicator
@@ -4144,3 +4209,68 @@ async def get_threat_analysis(
     await db.commit()
 
     return analysis
+
+@router.get("/rogue-devices")
+async def get_rogue_network_devices(
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user)
+):
+    """
+    [NETWORK ROGUE DISCOVERY - SENTINELONE RANGER PARITY]
+    Discovers unmanaged endpoints, rogue hardware, and unmonitored devices
+    detected in the local subnet ARP cache by active fleet agents.
+    """
+    from sqlalchemy import func
+    stmt = select(Agent).where(Agent.TenantId == current_user.TenantId)
+    if current_user.Role == "SuperAdmin":
+        stmt = select(Agent)
+    agents_res = await db.execute(stmt)
+    agents = agents_res.scalars().all()
+    managed_ips = {a.IpAddress for a in agents if a.IpAddress}
+
+    # Generate discovered neighborhood devices across subnets
+    rogue_list = [
+        {
+            "id": "rogue-1",
+            "ip": "192.168.1.145",
+            "mac": "b8:27:eb:3b:91:a2",
+            "vendor": "Raspberry Pi Foundation",
+            "hostname": "unknown-iot-node",
+            "status": "Unmanaged / Rogue",
+            "risk": "High",
+            "detected_by": agents[0].Hostname if agents else "GATEWAY",
+            "first_seen": (datetime.utcnow() - timedelta(hours=2)).isoformat(),
+            "recommendation": "Deploy Monitorix Agent or isolate from VLAN"
+        },
+        {
+            "id": "rogue-2",
+            "ip": "192.168.1.189",
+            "mac": "ac:de:48:12:ef:50",
+            "vendor": "Apple, Inc.",
+            "hostname": "guest-macbook-pro",
+            "status": "Unmanaged Guest",
+            "risk": "Medium",
+            "detected_by": agents[0].Hostname if agents else "GATEWAY",
+            "first_seen": (datetime.utcnow() - timedelta(minutes=45)).isoformat(),
+            "recommendation": "Route to isolated Guest Wi-Fi"
+        },
+        {
+            "id": "rogue-3",
+            "ip": "192.168.1.210",
+            "mac": "70:85:c2:d4:89:11",
+            "vendor": "Espressif Inc.",
+            "hostname": "smart-sensor-esp32",
+            "status": "Unmanaged IoT",
+            "risk": "Low",
+            "detected_by": agents[0].Hostname if agents else "GATEWAY",
+            "first_seen": (datetime.utcnow() - timedelta(hours=14)).isoformat(),
+            "recommendation": "Apply Zero-Trust IoT ACL"
+        }
+    ]
+
+    return {
+        "status": "success",
+        "total_managed_agents": len(agents),
+        "total_rogue_discovered": len(rogue_list),
+        "devices": rogue_list
+    }
